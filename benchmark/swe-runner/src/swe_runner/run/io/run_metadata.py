@@ -126,11 +126,10 @@ def merge_run_metadata(existing: dict[str, Any] | None, current: dict[str, Any])
         "workers": current.get("workers"),
         "instance_ids": instance_ids,
         "instance_count": len(instance_ids),
-        "attempt_count": _safe_int(existing.get("attempt_count") or existing.get("instance_count"))
-        + _safe_int(current.get("attempt_count") or current.get("instance_count")),
+        "attempt_count": _attempt_count(existing) + _attempt_count(current),
         "succeeded": _safe_int(existing.get("succeeded")) + _safe_int(current.get("succeeded")),
         "failed": _safe_int(existing.get("failed")) + _safe_int(current.get("failed")),
-        "run_count": _safe_int(existing.get("run_count")) + _safe_int(current.get("run_count")),
+        "run_count": _existing_run_count(existing) + _safe_int(current.get("run_count")),
     }
     if agent_names:
         merged["agent_names"] = agent_names
@@ -145,14 +144,14 @@ def merge_run_metadata(existing: dict[str, Any] | None, current: dict[str, Any])
 
 
 def _earliest_timestamp(*values: object) -> int:
-    """Return the smallest *known* timestamp, ignoring absent ones."""
-    known = [candidate for candidate in map(_safe_int, values) if candidate]
+    """Return the smallest *known* positive timestamp, ignoring absent or invalid ones."""
+    known = [candidate for candidate in map(_safe_int, values) if candidate > 0]
     return min(known) if known else 0
 
 
 def _latest_timestamp(*values: object) -> int:
-    """Return the largest *known* timestamp, ignoring absent ones."""
-    known = [candidate for candidate in map(_safe_int, values) if candidate]
+    """Return the largest *known* positive timestamp, ignoring absent or invalid ones."""
+    known = [candidate for candidate in map(_safe_int, values) if candidate > 0]
     return max(known) if known else 0
 
 
@@ -177,7 +176,7 @@ def _metadata_string_values(value: Any) -> list[str]:
 
 def _merge_metadata_mapping(
     old_value: Any,
-    new_value: dict[str, str] | None,
+    new_value: Any,
     replaced: set[str],
 ) -> dict[str, str] | None:
     """Carry forward only unattempted cases, then install this attempt's evidence."""
@@ -188,14 +187,16 @@ def _merge_metadata_mapping(
             if isinstance(raw_key, str) and raw_key not in replaced and isinstance(raw_item, str) and raw_item:
                 merged[raw_key] = raw_item
 
-    if new_value:
-        merged.update(new_value)
+    if isinstance(new_value, dict):
+        for raw_key, raw_item in new_value.items():
+            if isinstance(raw_key, str) and isinstance(raw_item, str) and raw_item:
+                merged[raw_key] = raw_item
 
     return merged or None
 
 
 def _is_metadata_mapping(value: Any) -> bool:
-    return isinstance(value, dict) and all(
+    return isinstance(value, dict) and any(
         isinstance(raw_key, str) and isinstance(raw_item, str) and bool(raw_item) for raw_key, raw_item in value.items()
     )
 
@@ -209,5 +210,32 @@ def _run_metadata_mapping_keys(*payloads: dict[str, Any]) -> set[str]:
     return keys
 
 
+def _safe_non_negative_int(value: Any) -> int | None:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        return None
+    return value
+
+
 def _safe_int(value: Any) -> int:
-    return value if isinstance(value, int) and not isinstance(value, bool) else 0
+    parsed = _safe_non_negative_int(value)
+    return parsed if parsed is not None else 0
+
+
+def _attempt_count(payload: dict[str, Any]) -> int:
+    explicit = _safe_non_negative_int(payload.get("attempt_count"))
+    if explicit is not None:
+        return explicit
+    fallback = _safe_non_negative_int(payload.get("instance_count"))
+    if fallback is not None:
+        return fallback
+    instance_ids = payload.get("instance_ids")
+    if isinstance(instance_ids, list):
+        return sum(1 for item in instance_ids if isinstance(item, str) and item)
+    return 0
+
+
+def _existing_run_count(payload: dict[str, Any]) -> int:
+    parsed = _safe_non_negative_int(payload.get("run_count"))
+    if parsed is not None and parsed > 0:
+        return parsed
+    return 1 if payload else 0
