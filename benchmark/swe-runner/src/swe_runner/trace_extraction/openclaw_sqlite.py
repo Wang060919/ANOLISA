@@ -33,6 +33,7 @@ from __future__ import annotations
 import json
 import logging
 import sqlite3
+from collections.abc import Mapping
 from contextlib import closing
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -162,14 +163,53 @@ class SessionUsage:
         }
 
 
+def _quote_sqlite_ident(name: str) -> str:
+    return '"' + name.replace('"', '""') + '"'
+
+
+def _matches_aggregate_session(
+    row_session_id: object,
+    event: Mapping[str, object],
+    data: Mapping[str, object],
+    expected_session_id: str,
+) -> bool:
+    """Return whether an aggregate row may be attributed to ``expected_session_id``.
+
+    Legacy stores omit session IDs from ``trajectory_runtime_events``; rows with
+    no explicit ID anywhere remain store-scoped. Any non-empty ID that disagrees
+    with ``expected_session_id`` (including across column and JSON fields) skips
+    the row, and when ``expected_session_id`` is empty every attributed row is
+    skipped.
+    """
+    expected = expected_session_id.strip()
+    candidates = (
+        row_session_id,
+        event.get("session_id"),
+        event.get("sessionId"),
+        data.get("session_id"),
+        data.get("sessionId"),
+    )
+    for raw in candidates:
+        if raw is None:
+            continue
+        if not isinstance(raw, str):
+            return False
+        normalized = raw.strip()
+        if not normalized:
+            continue
+        if not expected or normalized != expected:
+            return False
+    return True
+
+
 def _read_turns(connection: sqlite3.Connection, store_path: Path) -> tuple[str, list[TurnUsage]]:
     session_id: object = None
     turns: list[TurnUsage] = []
-    query = f"SELECT session_id, seq, event_json FROM {_TURN_TABLE} ORDER BY seq"  # noqa: S608
+    query = f"SELECT session_id, seq, event_json FROM {_TURN_TABLE} ORDER BY seq, rowid"  # noqa: S608
     for raw_session_id, seq, event_json in connection.execute(query):
         try:
             event = json.loads(event_json)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, RecursionError):
             continue
         message = event.get("message") if isinstance(event, dict) else None
         if not isinstance(message, dict) or message.get("role") != "assistant":
@@ -197,20 +237,42 @@ def _read_turns(connection: sqlite3.Connection, store_path: Path) -> tuple[str, 
     return session_id if isinstance(session_id, str) else "", turns
 
 
-def _read_aggregate(connection: sqlite3.Connection, expected: dict[str, int]) -> dict[str, int] | None:
+def _read_aggregate(
+    connection: sqlite3.Connection,
+    expected: dict[str, int],
+    session_id: str = "",
+) -> dict[str, int] | None:
     """Return a conflicting measurement if present, otherwise the first corroborating one."""
-    first = None
-    query = f"SELECT event_json FROM {_AGGREGATE_TABLE} ORDER BY rowid"  # noqa: S608
-    for (event_json,) in connection.execute(query):
+    first: dict[str, int] | None = None
+    col_lookup = {
+        str(row[1]).lower(): str(row[1])
+        for row in connection.execute(f"PRAGMA table_info({_AGGREGATE_TABLE})").fetchall()
+        if len(row) > 1
+    }
+    event_col = _quote_sqlite_ident(col_lookup["event_json"]) if "event_json" in col_lookup else "event_json"
+    session_col_name = col_lookup.get("session_id")
+    has_session_col = session_col_name is not None
+    if session_col_name is not None:
+        session_col = _quote_sqlite_ident(session_col_name)
+        query = f"SELECT {session_col}, {event_col} FROM {_AGGREGATE_TABLE} ORDER BY rowid"  # noqa: S608
+    else:
+        query = f"SELECT {event_col} FROM {_AGGREGATE_TABLE} ORDER BY rowid"  # noqa: S608
+    for row in connection.execute(query):
+        row_session_id: object = row[0] if has_session_col else None
+        event_json = row[1] if has_session_col else row[0]
         try:
             event = json.loads(event_json)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, RecursionError):
             continue
         if not isinstance(event, dict) or event.get("type") not in _AGGREGATE_EVENT_TYPES:
             continue
         data = event.get("data")
-        usage = data.get("usage") if isinstance(data, dict) else None
+        if not isinstance(data, dict):
+            continue
+        usage = data.get("usage")
         if not isinstance(usage, dict):
+            continue
+        if not _matches_aggregate_session(row_session_id, event, data, session_id):
             continue
         # The aggregate event names the sum "total" while per-turn rows call it
         # "totalTokens"; keep the source spelling so a future rename is visible.
@@ -245,7 +307,7 @@ def read_store_usage(store_path: Path) -> SessionUsage:
                 connection.execute("BEGIN")
             session_id, turns = _read_turns(connection, store_path)
             usage = SessionUsage(store_path=str(store_path), session_id=session_id, turns=turns)
-            usage.reported = _read_aggregate(connection, usage.billing_totals)
+            usage.reported = _read_aggregate(connection, usage.billing_totals, usage.session_id)
     except sqlite3.Error as exc:
         raise SqliteUsageError(f"cannot read OpenClaw agent store {store_path}: {exc}") from exc
 

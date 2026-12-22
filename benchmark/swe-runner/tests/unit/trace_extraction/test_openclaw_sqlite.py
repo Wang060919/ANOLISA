@@ -23,8 +23,10 @@ is spelled ``total`` rather than ``totalTokens``.
 import json
 import logging
 import sqlite3
+from collections.abc import Mapping
 from contextlib import closing
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -391,3 +393,319 @@ def test_non_assistant_usage_is_not_a_billed_turn(tmp_path: Path, role: str, ses
     assert usage.requests == 1
     assert usage.prompt_tokens == 13
     assert usage.aggregate_agrees is True
+
+
+def _write_store_with_session_column(
+    store_path: Path,
+    *,
+    turns: list[dict[str, int]],
+    aggregates: list[tuple[object, dict[str, object]]],
+    session_id: str = "session-1",
+    session_col_name: str = "session_id",
+) -> Path:
+    store_path.parent.mkdir(parents=True, exist_ok=True)
+    with closing(sqlite3.connect(store_path)) as connection, connection:
+        connection.execute(
+            "CREATE TABLE transcript_events (session_id TEXT, seq INTEGER, event_json TEXT, created_at TEXT)"
+        )
+        connection.execute(f'CREATE TABLE trajectory_runtime_events ("{session_col_name}" TEXT, event_json TEXT)')
+        for seq, turn in enumerate(turns, start=1):
+            connection.execute(
+                "INSERT INTO transcript_events VALUES (?, ?, ?, ?)",
+                (
+                    session_id,
+                    seq,
+                    _turn_event(
+                        input_tokens=turn["input"],
+                        output_tokens=turn["output"],
+                        cache_read=turn["cacheRead"],
+                        cache_write=turn.get("cacheWrite", 0),
+                    ),
+                    "2026-07-28T00:00:00Z",
+                ),
+            )
+        for row_session_id, event in aggregates:
+            connection.execute(
+                "INSERT INTO trajectory_runtime_events VALUES (?, ?)",
+                (row_session_id, json.dumps(event)),
+            )
+    return store_path
+
+
+def _agg_event(
+    usage: Mapping[str, object], *, event_type: str = "model.completed", **extra: object
+) -> dict[str, object]:
+    event: dict[str, object] = {"type": event_type, "data": {"usage": dict(usage)}}
+    event.update(extra)
+    return event
+
+
+@pytest.mark.parametrize("location", ["column", "top_snake", "top_camel", "data_snake", "data_camel"])
+def test_read_store_usage_ignores_foreign_session_mismatch_aggregate(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, location: str
+) -> None:
+    """A foreign session's aggregate must not trigger OPENCLAW_SQLITE_USAGE_MISMATCH."""
+    matching = {"input": 100, "output": 10, "cacheRead": 1000, "total": 1110}
+    foreign_usage = {"input": 999, "output": 99, "cacheRead": 9999, "total": 11097}
+
+    if location == "column":
+        store = _write_store_with_session_column(
+            tmp_path / "openclaw-agent.sqlite",
+            turns=[{"input": 100, "output": 10, "cacheRead": 1000}],
+            aggregates=[
+                ("other-session", _agg_event(foreign_usage)),
+                ("session-1", _agg_event(matching)),
+            ],
+            session_col_name="Session_ID",
+        )
+    else:
+        foreign_event: dict[str, object]
+        matching_event: dict[str, object]
+        if location == "top_snake":
+            foreign_event = _agg_event(foreign_usage, session_id="other-session")
+            matching_event = _agg_event(matching, session_id="session-1")
+        elif location == "top_camel":
+            foreign_event = _agg_event(foreign_usage, sessionId="other-session")
+            matching_event = _agg_event(matching, sessionId="session-1")
+        elif location == "data_snake":
+            foreign_event = {"type": "model.completed", "data": {"session_id": "other-session", "usage": foreign_usage}}
+            matching_event = {"type": "model.completed", "data": {"session_id": "session-1", "usage": matching}}
+        else:
+            foreign_event = {"type": "trace.artifacts", "data": {"sessionId": "other-session", "usage": foreign_usage}}
+            matching_event = {"type": "trace.artifacts", "data": {"sessionId": "session-1", "usage": matching}}
+
+        store = _write_store(
+            tmp_path / "openclaw-agent.sqlite",
+            turns=[{"input": 100, "output": 10, "cacheRead": 1000}],
+            aggregate=None,
+        )
+        with closing(sqlite3.connect(store)) as connection, connection:
+            connection.execute("INSERT INTO trajectory_runtime_events VALUES (?)", (json.dumps(foreign_event),))
+            connection.execute("INSERT INTO trajectory_runtime_events VALUES (?)", (json.dumps(matching_event),))
+
+    with caplog.at_level(logging.ERROR):
+        usage = read_store_usage(store)
+
+    assert usage.aggregate_agrees is True
+    assert usage.reported == matching
+    assert "OPENCLAW_SQLITE_USAGE_MISMATCH" not in caplog.text
+
+
+def test_read_store_usage_ignores_foreign_session_false_corroboration(tmp_path: Path) -> None:
+    """Matching totals from another session must not corroborate an aborted session."""
+    matching = {"input": 100, "output": 10, "cacheRead": 1000, "total": 1110}
+    store = _write_store_with_session_column(
+        tmp_path / "openclaw-agent.sqlite",
+        turns=[{"input": 100, "output": 10, "cacheRead": 1000}],
+        aggregates=[("probe-session", _agg_event(matching))],
+    )
+
+    usage = read_store_usage(store)
+
+    assert usage.reported is None
+    assert usage.aggregate_agrees is None
+
+
+def test_read_store_usage_skips_malformed_foreign_aggregate_but_validates_target(tmp_path: Path) -> None:
+    """An incomplete foreign aggregate must not crash the billed session report."""
+    matching = {"input": 100, "output": 10, "cacheRead": 1000, "total": 1110}
+    _write_store_with_session_column(
+        _profile_store(tmp_path, "instance-a"),
+        turns=[{"input": 100, "output": 10, "cacheRead": 1000}],
+        aggregates=[
+            ("other-session", _agg_event({"input": 50, "output": 5})),
+            ("session-1", _agg_event(matching)),
+        ],
+    )
+
+    report = build_usage_report(arm="local", profiles_root=tmp_path)
+    instances = report["instances"]
+    assert isinstance(instances, dict)
+    assert instances["instance-a"]["aggregate_agrees"] is True
+
+    bad_target = _write_store_with_session_column(
+        tmp_path / "bad-target.sqlite",
+        turns=[{"input": 100, "output": 10, "cacheRead": 1000}],
+        aggregates=[("session-1", _agg_event({"input": 100, "output": 10}))],
+    )
+    with pytest.raises(SqliteUsageError, match="billing field: cacheRead"):
+        read_store_usage(bad_target)
+
+
+def test_read_store_usage_zero_turns_ignores_attributed_foreign_aggregate(tmp_path: Path) -> None:
+    """Zero billed turns with only a foreign session aggregate is uncorroborated, not a mismatch."""
+    foreign_store = _write_store_with_session_column(
+        tmp_path / "foreign.sqlite",
+        turns=[],
+        aggregates=[
+            ("other-session", _agg_event({"input": 50, "output": 5, "cacheRead": 100, "total": 155})),
+            (None, _agg_event({"input": 50, "output": 5, "cacheRead": 100}, sessionId="other-json")),
+        ],
+    )
+    usage = read_store_usage(foreign_store)
+    assert usage.session_id == ""
+    assert usage.requests == 0
+    assert usage.reported is None
+    assert usage.aggregate_agrees is None
+
+    legacy_store = _write_store(
+        tmp_path / "legacy.sqlite",
+        turns=[],
+        aggregate={"input": 50, "output": 5, "cacheRead": 100, "total": 155},
+    )
+    legacy_usage = read_store_usage(legacy_store)
+    assert legacy_usage.session_id == ""
+    assert legacy_usage.reported is not None
+    assert legacy_usage.aggregate_agrees is False
+
+
+@pytest.mark.parametrize(
+    ("row_session_id", "event_extra", "data_extra", "expected_agrees"),
+    [
+        ("session-1", {"session_id": "other-session"}, {}, None),
+        ("session-1", {}, {"sessionId": "other-session"}, None),
+        ("session-1", {"session_id": "session-1", "sessionId": "other-session"}, {}, None),
+        (None, {"session_id": 123}, {}, None),
+        (None, {"session_id": None}, {"sessionId": "session-1"}, True),
+        (None, {"session_id": None}, {"sessionId": "other-session"}, None),
+        ("", {}, {}, True),
+        ("   ", {}, {}, True),
+        (None, {}, {}, True),
+    ],
+)
+def test_read_store_usage_handles_conflicting_and_unattributed_aggregate_ids(
+    tmp_path: Path,
+    row_session_id: object,
+    event_extra: dict[str, object],
+    data_extra: dict[str, object],
+    expected_agrees: bool | None,
+) -> None:
+    matching = {"input": 10, "output": 1, "cacheRead": 20, "total": 31}
+    event: dict[str, object] = {"type": "model.completed", "data": {"usage": matching, **data_extra}, **event_extra}
+    store = _write_store_with_session_column(
+        tmp_path / "agent.sqlite",
+        turns=[{"input": 10, "output": 1, "cacheRead": 20}],
+        aggregates=[(row_session_id, event)],
+    )
+
+    usage = read_store_usage(store)
+    assert usage.aggregate_agrees is expected_agrees
+
+
+def test_read_store_usage_matches_padded_session_id_consistently(tmp_path: Path) -> None:
+    matching = {"input": 10, "output": 1, "cacheRead": 20, "total": 31}
+    mismatching = {"input": 999, "output": 1, "cacheRead": 20, "total": 1020}
+    ok_store = _write_store_with_session_column(
+        tmp_path / "padded_ok.sqlite",
+        turns=[{"input": 10, "output": 1, "cacheRead": 20}],
+        session_id=" session-1 ",
+        aggregates=[(" session-1 ", {"type": "model.completed", "data": {"usage": matching}})],
+    )
+    bad_store = _write_store_with_session_column(
+        tmp_path / "padded_bad.sqlite",
+        turns=[{"input": 10, "output": 1, "cacheRead": 20}],
+        session_id=" session-1 ",
+        aggregates=[(" session-1 ", {"type": "model.completed", "data": {"usage": mismatching}})],
+    )
+
+    ok_usage = read_store_usage(ok_store)
+    assert ok_usage.session_id == " session-1 "
+    assert ok_usage.aggregate_agrees is True
+
+    bad_usage = read_store_usage(bad_store)
+    assert bad_usage.session_id == " session-1 "
+    assert bad_usage.aggregate_agrees is False
+
+
+def test_read_store_usage_skips_deeply_nested_json_recursion_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sentinel = '"__trigger_recursion__"'
+    store = _write_store(
+        tmp_path / "deep.sqlite",
+        turns=[{"input": 10, "output": 1, "cacheRead": 20}],
+        aggregate={"input": 10, "output": 1, "cacheRead": 20, "total": 31},
+    )
+    with closing(sqlite3.connect(store)) as connection, connection:
+        connection.execute(
+            "INSERT INTO transcript_events VALUES (?, ?, ?, ?)",
+            ("session-1", 2, sentinel, "2026-07-28T00:00:01Z"),
+        )
+        connection.execute(
+            "INSERT INTO trajectory_runtime_events VALUES (?)",
+            (sentinel,),
+        )
+
+    real_loads = json.loads
+
+    def flaky_loads(payload: str, *args: object, **kwargs: object) -> object:
+        if payload == sentinel:
+            raise RecursionError("maximum recursion depth exceeded")
+        return real_loads(payload, *args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(json, "loads", flaky_loads)
+
+    usage = read_store_usage(store)
+    assert usage.requests == 1
+    assert usage.prompt_tokens == 30
+    assert usage.aggregate_agrees is True
+
+
+def test_read_store_usage_orders_tied_and_null_seq_by_rowid(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    store = tmp_path / "tied-seq.sqlite"
+    with closing(sqlite3.connect(store)) as connection, connection:
+        connection.execute(
+            "CREATE TABLE transcript_events (session_id TEXT, seq INTEGER, event_json TEXT, created_at TEXT)"
+        )
+        connection.execute("CREATE TABLE trajectory_runtime_events (event_json TEXT)")
+        rows: list[tuple[str, int | None, int]] = [
+            ("session-1", None, 1),
+            ("session-1", None, 2),
+            ("session-1", 5, 3),
+            ("session-1", 5, 4),
+            ("session-1", 5, 5),
+        ]
+        for session_id, seq, input_tokens in rows:
+            connection.execute(
+                "INSERT INTO transcript_events VALUES (?, ?, ?, ?)",
+                (
+                    session_id,
+                    seq,
+                    _turn_event(input_tokens=input_tokens, output_tokens=0, cache_read=0),
+                    "2026-07-28T00:00:00Z",
+                ),
+            )
+
+    real_connect = sqlite3.connect
+    executed_queries: list[str] = []
+
+    class _RecordingConnection:
+        def __init__(self, inner: sqlite3.Connection) -> None:
+            self._inner = inner
+
+        def execute(self, sql: str, parameters: Any = ()) -> sqlite3.Cursor:
+            executed_queries.append(sql)
+            return self._inner.execute(sql, parameters)
+
+        def __enter__(self) -> "_RecordingConnection":
+            self._inner.__enter__()
+            return self
+
+        def __exit__(self, *args: Any) -> object:
+            return self._inner.__exit__(*args)
+
+        def close(self) -> None:
+            self._inner.close()
+
+        @property
+        def in_transaction(self) -> bool:
+            return self._inner.in_transaction
+
+    def recording_connect(*args: Any, **kwargs: Any) -> _RecordingConnection:
+        return _RecordingConnection(real_connect(*args, **kwargs))
+
+    monkeypatch.setattr(sqlite3, "connect", recording_connect)
+
+    usage = read_store_usage(store)
+    assert [turn.input_tokens for turn in usage.turns] == [1, 2, 3, 4, 5]
+    assert any("ORDER BY seq, rowid" in query for query in executed_queries)
