@@ -59,6 +59,37 @@ static inline int printk(const char *fmt, ...) { (void)fmt; return 0; }
 #define _STUB_ERRNO_H
 #define EFAULT 14
 #define EINVAL 22
+#define ERESTARTSYS 512
+#endif
+""".lstrip(),
+    "linux/mutex.h": r"""
+#ifndef _STUB_MUTEX_H
+#define _STUB_MUTEX_H
+#include <pthread.h>
+struct mutex {
+    pthread_mutex_t lock;
+};
+#define DEFINE_MUTEX(mutexname) \
+    struct mutex mutexname = { .lock = PTHREAD_MUTEX_INITIALIZER }
+static int stub_mutex_interrupt_next = 0;
+static inline void mutex_init(struct mutex *lock) {
+    pthread_mutex_init(&lock->lock, NULL);
+}
+static inline void mutex_destroy(struct mutex *lock) {
+    pthread_mutex_destroy(&lock->lock);
+}
+static inline void mutex_lock(struct mutex *lock) {
+    pthread_mutex_lock(&lock->lock);
+}
+static inline int mutex_lock_interruptible(struct mutex *lock) {
+    if (__atomic_exchange_n(&stub_mutex_interrupt_next, 0, __ATOMIC_SEQ_CST)) {
+        return -4; /* -EINTR */
+    }
+    return pthread_mutex_lock(&lock->lock) == 0 ? 0 : -4;
+}
+static inline void mutex_unlock(struct mutex *lock) {
+    pthread_mutex_unlock(&lock->lock);
+}
 #endif
 """.lstrip(),
     "linux/string.h": r"""
@@ -157,16 +188,17 @@ static int stub_copy_to_fault_mode = 0;   /* 0=ok, 1=full fault, 2=partial fault
 static int stub_copy_from_fault_mode = 0; /* 0=ok, 1=full fault, 2=partial fault */
 
 static inline unsigned long copy_to_user(void *to, const void *from, unsigned long n) {
-    stub_copy_to_calls++;
-    stub_last_to_n = n;
+    __atomic_fetch_add(&stub_copy_to_calls, 1, __ATOMIC_RELAXED);
+    __atomic_store_n(&stub_last_to_n, n, __ATOMIC_RELAXED);
     if (n > 256UL) {
         fprintf(stderr, "copy_to_user called with out-of-bounds length: %lu\n", n);
         exit(10);
     }
-    if (stub_copy_to_fault_mode == 1) {
+    int fault_mode = __atomic_load_n(&stub_copy_to_fault_mode, __ATOMIC_RELAXED);
+    if (fault_mode == 1) {
         return n;
     }
-    if (stub_copy_to_fault_mode == 2) {
+    if (fault_mode == 2) {
         unsigned long copied = n > 1UL ? n / 2UL : 0UL;
         if (copied > 0UL) {
             memcpy(to, from, copied);
@@ -178,16 +210,17 @@ static inline unsigned long copy_to_user(void *to, const void *from, unsigned lo
 }
 
 static inline unsigned long copy_from_user(void *to, const void *from, unsigned long n) {
-    stub_copy_from_calls++;
-    stub_last_from_n = n;
+    __atomic_fetch_add(&stub_copy_from_calls, 1, __ATOMIC_RELAXED);
+    __atomic_store_n(&stub_last_from_n, n, __ATOMIC_RELAXED);
     if (n > 256UL) {
         fprintf(stderr, "copy_from_user called with out-of-bounds length: %lu\n", n);
         exit(11);
     }
-    if (stub_copy_from_fault_mode == 1) {
+    int fault_mode = __atomic_load_n(&stub_copy_from_fault_mode, __ATOMIC_RELAXED);
+    if (fault_mode == 1) {
         return n;
     }
-    if (stub_copy_from_fault_mode == 2) {
+    if (fault_mode == 2) {
         /* Simulate a partial copy that writes into `to` before faulting. */
         unsigned long copied = n > 1UL ? n / 2UL : 0UL;
         if (copied > 0UL) {
@@ -381,6 +414,293 @@ int main(void) {{
 }}
 """.lstrip()
 
+CONCURRENCY_HARNESS_TEMPLATE = r"""
+#define _GNU_SOURCE
+#include <pthread.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "{char_device_c}"
+
+#define NUM_WRITERS 4
+#define NUM_READERS 4
+#define WRITER_ITERS 5000
+#define READER_ITERS 10000
+#define SHARED_OFFSET_READERS 4
+#define SHARED_OFFSET_MSG_LEN 200
+
+struct pattern_spec {{
+    char ch;
+    size_t len;
+}};
+
+static const struct pattern_spec PATTERNS[NUM_WRITERS] = {{
+    {{ 'A', 255 }},
+    {{ 'B', 191 }},
+    {{ 'C', 127 }},
+    {{ 'D', 63 }},
+}};
+
+static pthread_barrier_t start_barrier;
+static int writers_done = 0;
+static unsigned long torn_reads = 0;
+static unsigned long bad_lengths = 0;
+static loff_t shared_offset = 0;
+static size_t shared_bytes_total = 0;
+static int shared_read_errors = 0;
+
+static int is_valid_pattern_len(char ch, size_t len) {{
+    for (int i = 0; i < NUM_WRITERS; i++) {{
+        if (PATTERNS[i].ch == ch && PATTERNS[i].len == len) {{
+            return 1;
+        }}
+    }}
+    return 0;
+}}
+
+static void *writer_thread(void *arg) {{
+    int idx = *(const int *)arg;
+    char payload[BUFFER_SIZE];
+    loff_t off = 0;
+
+    memset(payload, PATTERNS[idx].ch, PATTERNS[idx].len);
+    payload[PATTERNS[idx].len] = '\0';
+
+    pthread_barrier_wait(&start_barrier);
+    for (int i = 0; i < WRITER_ITERS; i++) {{
+        ssize_t rc = chardev_write(NULL, payload, PATTERNS[idx].len, &off);
+        if (rc != (ssize_t)PATTERNS[idx].len) {{
+            fprintf(stderr, "writer %d unexpected rc=%zd\n", idx, rc);
+            exit(20);
+        }}
+    }}
+    return NULL;
+}}
+
+static void *reader_thread(void *arg) {{
+    (void)arg;
+    char out[BUFFER_SIZE];
+
+    pthread_barrier_wait(&start_barrier);
+    for (int i = 0; i < READER_ITERS || !__atomic_load_n(&writers_done, __ATOMIC_ACQUIRE); i++) {{
+        loff_t off = 0;
+        ssize_t rc;
+
+        memset(out, 0, sizeof(out));
+        rc = chardev_read(NULL, out, BUFFER_SIZE, &off);
+        if (rc <= 0) {{
+            __atomic_fetch_add(&bad_lengths, 1, __ATOMIC_RELAXED);
+            continue;
+        }}
+        char first = out[0];
+        if (!is_valid_pattern_len(first, (size_t)rc)) {{
+            __atomic_fetch_add(&bad_lengths, 1, __ATOMIC_RELAXED);
+            continue;
+        }}
+        for (ssize_t j = 1; j < rc; j++) {{
+            if (out[j] != first) {{
+                __atomic_fetch_add(&torn_reads, 1, __ATOMIC_RELAXED);
+                break;
+            }}
+        }}
+    }}
+    return NULL;
+}}
+
+static void *shared_offset_reader(void *arg) {{
+    (void)arg;
+    char out[16];
+    size_t local_total = 0;
+
+    pthread_barrier_wait(&start_barrier);
+    for (;;) {{
+        ssize_t rc = chardev_read(NULL, out, 1, &shared_offset);
+        if (rc == 0) {{
+            break;
+        }}
+        if (rc < 0 || rc != 1 || out[0] != 'Z') {{
+            __atomic_fetch_add(&shared_read_errors, 1, __ATOMIC_RELAXED);
+            break;
+        }}
+        local_total += (size_t)rc;
+    }}
+    __atomic_fetch_add(&shared_bytes_total, local_total, __ATOMIC_RELAXED);
+    return NULL;
+}}
+
+int main(void) {{
+    pthread_t writers[NUM_WRITERS];
+    pthread_t readers[NUM_READERS];
+    pthread_t shared_readers[SHARED_OFFSET_READERS];
+    int writer_ids[NUM_WRITERS];
+    char init_msg[BUFFER_SIZE];
+    loff_t off = 0;
+
+    /* Seed with a valid pattern so initial reads match PATTERNS. */
+    memset(init_msg, PATTERNS[0].ch, PATTERNS[0].len);
+    init_msg[PATTERNS[0].len] = '\0';
+    if (chardev_write(NULL, init_msg, PATTERNS[0].len, &off) != (ssize_t)PATTERNS[0].len) {{
+        fprintf(stderr, "initial write failed\n");
+        return 1;
+    }}
+
+    pthread_barrier_init(&start_barrier, NULL, NUM_WRITERS + NUM_READERS);
+    for (int i = 0; i < NUM_WRITERS; i++) {{
+        writer_ids[i] = i;
+        if (pthread_create(&writers[i], NULL, writer_thread, &writer_ids[i]) != 0) {{
+            fprintf(stderr, "pthread_create writer failed\n");
+            return 2;
+        }}
+    }}
+    for (int i = 0; i < NUM_READERS; i++) {{
+        if (pthread_create(&readers[i], NULL, reader_thread, NULL) != 0) {{
+            fprintf(stderr, "pthread_create reader failed\n");
+            return 3;
+        }}
+    }}
+
+    for (int i = 0; i < NUM_WRITERS; i++) {{
+        pthread_join(writers[i], NULL);
+    }}
+    __atomic_store_n(&writers_done, 1, __ATOMIC_RELEASE);
+    for (int i = 0; i < NUM_READERS; i++) {{
+        pthread_join(readers[i], NULL);
+    }}
+    pthread_barrier_destroy(&start_barrier);
+
+    if (torn_reads > 0 || bad_lengths > 0) {{
+        fprintf(stderr, "concurrent read/write inconsistency: torn_reads=%lu bad_lengths=%lu\n",
+                torn_reads, bad_lengths);
+        return 4;
+    }}
+
+    /* Concurrent reads sharing a single loff_t must deliver each byte exactly once. */
+    memset(init_msg, 'Z', SHARED_OFFSET_MSG_LEN);
+    init_msg[SHARED_OFFSET_MSG_LEN] = '\0';
+    if (chardev_write(NULL, init_msg, SHARED_OFFSET_MSG_LEN, &off) != SHARED_OFFSET_MSG_LEN) {{
+        fprintf(stderr, "shared-offset seed write failed\n");
+        return 5;
+    }}
+    shared_offset = 0;
+    pthread_barrier_init(&start_barrier, NULL, SHARED_OFFSET_READERS);
+    for (int i = 0; i < SHARED_OFFSET_READERS; i++) {{
+        if (pthread_create(&shared_readers[i], NULL, shared_offset_reader, NULL) != 0) {{
+            fprintf(stderr, "pthread_create shared reader failed\n");
+            return 6;
+        }}
+    }}
+    for (int i = 0; i < SHARED_OFFSET_READERS; i++) {{
+        pthread_join(shared_readers[i], NULL);
+    }}
+    pthread_barrier_destroy(&start_barrier);
+
+    if (shared_read_errors != 0 || shared_bytes_total != SHARED_OFFSET_MSG_LEN ||
+        shared_offset != SHARED_OFFSET_MSG_LEN) {{
+        fprintf(stderr, "shared offset mismatch: errors=%d total=%zu offset=%lld\n",
+                shared_read_errors, shared_bytes_total, (long long)shared_offset);
+        return 7;
+    }}
+
+    return 0;
+}}
+""".lstrip()
+
+INTERRUPT_HARNESS_TEMPLATE = r"""
+#define _GNU_SOURCE
+#include <stdio.h>
+#include <string.h>
+
+#include "{char_device_c}"
+
+int main(void) {{
+    char out[BUFFER_SIZE];
+    loff_t off = 3;
+    ssize_t rc;
+
+    /* Interrupted read must return -ERESTARTSYS without modifying offset. */
+    __atomic_store_n(&stub_mutex_interrupt_next, 1, __ATOMIC_SEQ_CST);
+    rc = chardev_read(NULL, out, 10, &off);
+    if (rc != -ERESTARTSYS) {{
+        fprintf(stderr, "interrupted read returned %zd, expected %d\n", rc, -ERESTARTSYS);
+        return 1;
+    }}
+    if (off != 3) {{
+        fprintf(stderr, "interrupted read modified offset to %lld\n", (long long)off);
+        return 2;
+    }}
+
+    /* Interrupted write must return -ERESTARTSYS without modifying buffer or size. */
+    size_t orig_size = message_size;
+    char orig_buf[BUFFER_SIZE];
+    memcpy(orig_buf, message_buffer, BUFFER_SIZE);
+
+    __atomic_store_n(&stub_mutex_interrupt_next, 1, __ATOMIC_SEQ_CST);
+    rc = chardev_write(NULL, "SHOULD-NOT-COMMIT", 17, &off);
+    if (rc != -ERESTARTSYS) {{
+        fprintf(stderr, "interrupted write returned %zd, expected %d\n", rc, -ERESTARTSYS);
+        return 3;
+    }}
+    if (message_size != orig_size || memcmp(message_buffer, orig_buf, BUFFER_SIZE) != 0) {{
+        fprintf(stderr, "interrupted write mutated buffer state\n");
+        return 4;
+    }}
+
+    return 0;
+}}
+""".lstrip()
+
+
+def _write_stub_headers(inc_dir: Path) -> None:
+    for rel, stub in STUB_HEADERS.items():
+        header = inc_dir / rel
+        header.parent.mkdir(parents=True, exist_ok=True)
+        header.write_text(stub, encoding="utf-8")
+
+
+def _supports_tsan() -> bool:
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp_path = Path(tmp)
+        probe = tmp_path / "tsan_probe.c"
+        binary = tmp_path / "tsan_probe"
+        probe.write_text(
+            "#include <pthread.h>\n"
+            "static void *worker(void *arg){(void)arg;return NULL;}\n"
+            "int main(void){pthread_t t;"
+            "if(pthread_create(&t,NULL,worker,NULL)!=0)return 1;"
+            "return pthread_join(t,NULL);}\n",
+            encoding="utf-8",
+        )
+        res = subprocess.run(
+            [
+                "gcc",
+                "-pthread",
+                "-O1",
+                "-g",
+                "-fsanitize=thread",
+                str(probe),
+                "-o",
+                str(binary),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if res.returncode != 0:
+            return False
+        try:
+            run_res = subprocess.run(
+                [str(binary)],
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=10,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            return False
+        return run_res.returncode == 0 and "ThreadSanitizer" not in run_res.stderr
+
 
 class CharDeviceBoundsTests(unittest.TestCase):
     def test_avoids_signed_int_narrowing_and_checks_copy_faults(self) -> None:
@@ -393,15 +713,50 @@ class CharDeviceBoundsTests(unittest.TestCase):
         self.assertIn("copy_to_user(", source)
         self.assertIn("copy_from_user(", source)
 
+    def test_serializes_shared_state_with_mutex(self) -> None:
+        source = CHAR_DEVICE_C.read_text(encoding="utf-8")
+        self.assertIn("#include <linux/mutex.h>", source)
+        self.assertIn("DEFINE_MUTEX(chardev_lock)", source)
+        self.assertIn("mutex_lock_interruptible(&chardev_lock)", source)
+        self.assertIn("mutex_unlock(&chardev_lock)", source)
+        self.assertIn("-ERESTARTSYS", source)
+
     @unittest.skipUnless(shutil.which("gcc"), "gcc is required")
     def test_read_and_write_bounds_large_counts_and_copy_faults(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
             inc_dir = tmp_path / "include"
-            for rel, stub in STUB_HEADERS.items():
-                header = inc_dir / rel
-                header.parent.mkdir(parents=True, exist_ok=True)
-                header.write_text(stub, encoding="utf-8")
+            _write_stub_headers(inc_dir)
+
+            obj = tmp_path / "char_device.o"
+            obj_res = subprocess.run(
+                [
+                    "gcc",
+                    "-std=gnu11",
+                    "-Wall",
+                    "-Wextra",
+                    "-Wno-unused-parameter",
+                    "-Wdeclaration-after-statement",
+                    "-Wframe-larger-than=1024",
+                    "-Werror",
+                    "-O1",
+                    "-pthread",
+                    "-isystem",
+                    str(inc_dir),
+                    "-c",
+                    str(CHAR_DEVICE_C),
+                    "-o",
+                    str(obj),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(
+                obj_res.returncode,
+                0,
+                f"char_device.c object check failed:\nstdout:\n{obj_res.stdout}\nstderr:\n{obj_res.stderr}",
+            )
 
             harness = tmp_path / "harness.c"
             binary = tmp_path / "harness"
@@ -416,6 +771,7 @@ class CharDeviceBoundsTests(unittest.TestCase):
                     "-Wextra",
                     "-Wno-unused-parameter",
                     "-Werror",
+                    "-pthread",
                     f"-I{inc_dir}",
                     str(harness),
                     "-o",
@@ -440,6 +796,98 @@ class CharDeviceBoundsTests(unittest.TestCase):
                 run_res.returncode,
                 0,
                 f"harness failed:\nstdout:\n{run_res.stdout}\nstderr:\n{run_res.stderr}",
+            )
+
+    @unittest.skipUnless(shutil.which("gcc"), "gcc is required")
+    def test_concurrent_read_write_has_no_torn_reads_or_data_races(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            inc_dir = tmp_path / "include"
+            _write_stub_headers(inc_dir)
+
+            harness = tmp_path / "concurrency_harness.c"
+            binary = tmp_path / "concurrency_harness"
+            harness.write_text(
+                CONCURRENCY_HARNESS_TEMPLATE.format(char_device_c=CHAR_DEVICE_C.as_posix()),
+                encoding="utf-8",
+            )
+            flags = [
+                "gcc",
+                "-Wall",
+                "-Wextra",
+                "-Wno-unused-parameter",
+                "-Werror",
+                "-pthread",
+                "-O1",
+                "-g",
+            ]
+            if _supports_tsan():
+                flags.append("-fsanitize=thread")
+            flags.extend([f"-I{inc_dir}", str(harness), "-o", str(binary)])
+            compile_res = subprocess.run(flags, capture_output=True, text=True, check=False)
+            self.assertEqual(
+                compile_res.returncode,
+                0,
+                f"gcc failed:\nstdout:\n{compile_res.stdout}\nstderr:\n{compile_res.stderr}",
+            )
+            run_res = subprocess.run(
+                [str(binary)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(
+                run_res.returncode,
+                0,
+                f"concurrency harness failed:\nstdout:\n{run_res.stdout}\nstderr:\n{run_res.stderr}",
+            )
+            self.assertNotIn("WARNING: ThreadSanitizer", run_res.stderr)
+
+    @unittest.skipUnless(shutil.which("gcc"), "gcc is required")
+    def test_interrupted_mutex_lock_returns_erestartsys_without_mutating_state(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            inc_dir = tmp_path / "include"
+            _write_stub_headers(inc_dir)
+
+            harness = tmp_path / "interrupt_harness.c"
+            binary = tmp_path / "interrupt_harness"
+            harness.write_text(
+                INTERRUPT_HARNESS_TEMPLATE.format(char_device_c=CHAR_DEVICE_C.as_posix()),
+                encoding="utf-8",
+            )
+            compile_res = subprocess.run(
+                [
+                    "gcc",
+                    "-Wall",
+                    "-Wextra",
+                    "-Wno-unused-parameter",
+                    "-Werror",
+                    "-pthread",
+                    f"-I{inc_dir}",
+                    str(harness),
+                    "-o",
+                    str(binary),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(
+                compile_res.returncode,
+                0,
+                f"gcc failed:\nstdout:\n{compile_res.stdout}\nstderr:\n{compile_res.stderr}",
+            )
+            run_res = subprocess.run(
+                [str(binary)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(
+                run_res.returncode,
+                0,
+                f"interrupt harness failed:\nstdout:\n{run_res.stdout}\nstderr:\n{run_res.stderr}",
             )
 
 
