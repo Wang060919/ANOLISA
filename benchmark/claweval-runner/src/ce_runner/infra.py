@@ -138,7 +138,7 @@ def check_gateway(config_path: str) -> int:
         config = json.load(f)
     port = config["gateway"]["port"]
     try:
-        r = httpx.get(f"http://127.0.0.1:{port}/health", timeout=3)
+        r = httpx.get(f"http://127.0.0.1:{port}/health", timeout=3, trust_env=False)
         if r.status_code == 200:
             return port
     except Exception as e:
@@ -191,7 +191,7 @@ def restart_gateway(config_path: str, gateway_port: int):
     last_err = None
     for _ in range(45):
         try:
-            r = httpx.get(health_url, timeout=3)
+            r = httpx.get(health_url, timeout=3, trust_env=False)
             if r.status_code == 200:
                 time.sleep(8)
                 return True
@@ -682,7 +682,7 @@ def reset_services(task_yaml: str | None = None, *, after_start: bool = False):
         return
     for port, path in RESET_PATHS.items():
         try:
-            httpx.post(f"http://localhost:{port}{path}", json={}, timeout=3)
+            httpx.post(f"http://localhost:{port}{path}", json={}, timeout=3, trust_env=False)
         except Exception:
             pass
 

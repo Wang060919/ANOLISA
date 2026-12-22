@@ -28,9 +28,11 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import ipaddress
 import json
 import math
 import sys
+from urllib.parse import urlparse
 
 from mcp.types import ImageContent, TextContent
 
@@ -124,6 +126,26 @@ _MAX_RETRIES = 2
 _BACKOFF_SECONDS = (1, 2)
 
 
+def _is_loopback_url(url: str) -> bool:
+    """Return True when *url* targets a loopback host (localhost, 127/8, ::1)."""
+    try:
+        host = urlparse(url).hostname
+    except ValueError:
+        return False
+    if not host:
+        return False
+    normalized = host.rstrip(".").lower()
+    if normalized == "localhost":
+        return True
+    try:
+        addr = ipaddress.ip_address(normalized)
+    except ValueError:
+        return False
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+        return addr.ipv4_mapped.is_loopback
+    return addr.is_loopback
+
+
 def _call_container(sandbox_url: str, tool_name: str, params: dict) -> str:
     """Call the container HTTP API and return JSON response.
 
@@ -139,11 +161,12 @@ def _call_container(sandbox_url: str, tool_name: str, params: dict) -> str:
     endpoint = f"{sandbox_url.rstrip('/')}{path}"
     payload = _translate_payload(tool_name, params)
     http_timeout = _request_timeout_seconds(tool_name, payload)
+    trust_env = not _is_loopback_url(endpoint)
 
     last_error: Exception | None = None
     for attempt in range(_MAX_RETRIES + 1):
         try:
-            with httpx.Client(timeout=http_timeout) as client:
+            with httpx.Client(timeout=http_timeout, trust_env=trust_env) as client:
                 resp = client.post(endpoint, json=payload)
                 try:
                     body = resp.json()
