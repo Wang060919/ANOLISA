@@ -1,9 +1,13 @@
 //! Behavior gates for pair identity, lifecycle, publication and filesystem trust boundaries.
 
-use std::fs;
+use std::ffi::OsStr;
+use std::fs::{self, File};
 use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _, symlink};
 use std::path::{Path, PathBuf};
 
+use rustix::fs::{Mode, OFlags, openat};
+
+use crate::filesystem::{DirectoryAccess, PinnedDirectory, cleanup_created_file};
 use crate::{
     CredentialId, CredentialState, CredentialStore, CredentialStoreError, FakeFormat,
     MAX_ACTIVE_FAKES_PER_SCOPE, MAX_FAKES_TOTAL, PairInput, STORE_FILE_NAME, ScopeId, Secret,
@@ -1243,8 +1247,22 @@ fn owner_file_creates_private_directories_and_never_replaces() {
     assert!(write_owner_file(&directory, "foreign", FAKE, uid.wrapping_add(1), gid).is_err());
     assert!(!directory.join("foreign").exists());
     assert_eq!(fs::read_to_string(&path).unwrap(), FAKE);
-    for name in ["", ".", "..", "x/y"] {
-        assert!(write_owner_file(&directory, name, FAKE, uid, gid).is_err());
+    for name in [
+        "",
+        ".",
+        "..",
+        "x/y",
+        "../escape",
+        "/etc/passwd",
+        "bad\0name",
+    ] {
+        assert!(matches!(
+            write_owner_file(&directory, name, FAKE, uid, gid),
+            Err(CredentialStoreError::UnsafePath {
+                reason: "file name must be one path component",
+                ..
+            })
+        ));
     }
     assert!(write_owner_file(&directory, "bad", "has space", uid, gid).is_err());
     assert!(!directory.join("bad").exists());
@@ -1325,4 +1343,165 @@ fn root_asset_requires_root_ownership_and_no_shared_write() {
         assert!(read_root_asset(&path, 64).is_err());
     }
     assert!(read_root_asset(&root.path().join("missing"), 64).is_err());
+}
+
+#[test]
+fn pinned_directory_rejects_non_single_component_file_names() {
+    let root = tempfile::tempdir().unwrap();
+    let pinned = root.path().join("pinned");
+    fs::create_dir(&pinned).unwrap();
+    fs::set_permissions(&pinned, fs::Permissions::from_mode(0o700)).unwrap();
+    let outside = root.path().join("outside");
+    fs::write(&outside, "keep-outside").unwrap();
+    fs::set_permissions(&outside, fs::Permissions::from_mode(0o600)).unwrap();
+    let sub = pinned.join("sub");
+    fs::create_dir(&sub).unwrap();
+    let nested = sub.join("nested");
+    fs::write(&nested, "keep-nested").unwrap();
+    fs::set_permissions(&nested, fs::Permissions::from_mode(0o600)).unwrap();
+
+    let directory = PinnedDirectory::open_existing(&pinned, DirectoryAccess::OwnerOnly)
+        .unwrap()
+        .unwrap();
+    let outside_abs = outside.to_str().unwrap();
+    for name in [
+        "",
+        ".",
+        "..",
+        "sub/nested",
+        "../outside",
+        "/etc/passwd",
+        outside_abs,
+        "bad\0name",
+    ] {
+        let read_error = directory.read_file(name, 0o600, 1024).unwrap_err();
+        let expected_path = directory.path().join(name);
+        assert!(
+            matches!(
+                &read_error,
+                CredentialStoreError::UnsafePath {
+                    path,
+                    reason: "file name must be one path component",
+                } if path == &expected_path
+            ),
+            "read_file({name:?}) returned {read_error:?}"
+        );
+        let failure = directory
+            .write_atomic(name, b"overwrite", 0o600, None)
+            .unwrap_err();
+        assert!(
+            !failure.replaced,
+            "write_atomic({name:?}) set replaced=true"
+        );
+        assert!(
+            matches!(
+                &failure.error,
+                CredentialStoreError::UnsafePath {
+                    path,
+                    reason: "file name must be one path component",
+                } if path == &expected_path
+            ),
+            "write_atomic({name:?}) returned {:?}",
+            failure.error
+        );
+    }
+
+    assert_eq!(fs::read_to_string(&outside).unwrap(), "keep-outside");
+    assert_eq!(fs::read_to_string(&nested).unwrap(), "keep-nested");
+    assert!(!fs::read_dir(&pinned).unwrap().any(|entry| {
+        entry
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .starts_with(".tmp-")
+    }));
+
+    assert!(
+        directory
+            .write_atomic("valid.json", b"ok", 0o600, None)
+            .is_ok()
+    );
+    assert_eq!(
+        directory.read_file("valid.json", 0o600, 1024).unwrap(),
+        Some(b"ok".to_vec())
+    );
+}
+
+#[test]
+fn cleanup_created_file_verifies_inode_and_surfaces_cleanup_errors() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("owner");
+    fs::create_dir(&dir).unwrap();
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+    let parent = PinnedDirectory::open_existing(&dir, DirectoryAccess::OwnerOnly)
+        .unwrap()
+        .unwrap()
+        .file;
+    let create = |name: &str| -> (File, PathBuf) {
+        let path = dir.join(name);
+        let file = File::from(
+            openat(
+                &parent,
+                name,
+                OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::from_raw_mode(0o600),
+            )
+            .unwrap(),
+        );
+        (file, path)
+    };
+
+    // Matching inode is unlinked.
+    let (same_file, same_path) = create("same");
+    cleanup_created_file(&same_file, &parent, OsStr::new("same"), &same_path).unwrap();
+    assert!(!same_path.exists());
+
+    // Foreign replacement with a different inode is preserved intact.
+    let (old_file, replaced_path) = create("replaced");
+    fs::remove_file(&replaced_path).unwrap();
+    fs::write(&replaced_path, "foreign").unwrap();
+    cleanup_created_file(&old_file, &parent, OsStr::new("replaced"), &replaced_path).unwrap();
+    assert_eq!(fs::read_to_string(&replaced_path).unwrap(), "foreign");
+
+    // Symlink replacement pointing to our original inode is NOT followed or unlinked.
+    let (linked_file, symlink_path) = create("symlinked");
+    let hardlink_path = dir.join("kept");
+    fs::hard_link(&symlink_path, &hardlink_path).unwrap();
+    fs::remove_file(&symlink_path).unwrap();
+    symlink(&hardlink_path, &symlink_path).unwrap();
+    cleanup_created_file(
+        &linked_file,
+        &parent,
+        OsStr::new("symlinked"),
+        &symlink_path,
+    )
+    .unwrap();
+    assert!(
+        fs::symlink_metadata(&symlink_path)
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    assert!(hardlink_path.exists());
+
+    // Already removed file is treated as cleaned up.
+    let (gone_file, gone_path) = create("gone");
+    fs::remove_file(&gone_path).unwrap();
+    cleanup_created_file(&gone_file, &parent, OsStr::new("gone"), &gone_path).unwrap();
+
+    // Non-ENOENT statat failure is surfaced rather than ignored.
+    let err =
+        cleanup_created_file(&gone_file, &gone_file, OsStr::new("gone"), &gone_path).unwrap_err();
+    assert!(matches!(err, CredentialStoreError::Io { .. }));
+
+    // Unlink failure is surfaced rather than ignored (non-root enforces 0500).
+    if !rustix::process::geteuid().is_root() {
+        let (locked_file, locked_path) = create("locked");
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o500)).unwrap();
+        let err = cleanup_created_file(&locked_file, &parent, OsStr::new("locked"), &locked_path)
+            .unwrap_err();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(matches!(err, CredentialStoreError::Io { .. }));
+        assert!(locked_path.exists());
+    }
 }

@@ -1,5 +1,6 @@
 //! Descriptor-pinned directories with ownership checks and atomic replacement.
 
+use std::ffi::OsStr;
 use std::fmt::Write as _;
 use std::fs::File;
 use std::io::{Read as _, Write as _};
@@ -185,6 +186,7 @@ impl PinnedDirectory {
         limit: u64,
     ) -> Result<Option<Vec<u8>>, CredentialStoreError> {
         let path = self.path.join(name);
+        validate_single_component_name(name, &path)?;
         let file = match openat(
             &self.file,
             name,
@@ -218,6 +220,8 @@ impl PinnedDirectory {
             replaced: false,
             error,
         };
+        let target_path = self.path.join(name);
+        validate_single_component_name(name, &target_path).map_err(not_replaced)?;
         let temporary = temporary_name().map_err(not_replaced)?;
         let temporary_path = self.path.join(&temporary);
         let result = (|| {
@@ -245,7 +249,7 @@ impl PinnedDirectory {
             file.sync_all()
                 .map_err(|error| io_error(&temporary_path, error))?;
             renameat(&self.file, temporary.as_str(), &self.file, name)
-                .map_err(|error| io_error(self.path.join(name), error))
+                .map_err(|error| io_error(target_path, error))
         })();
         if let Err(error) = result {
             let _ = unlinkat(&self.file, temporary.as_str(), AtFlags::empty());
@@ -334,13 +338,7 @@ pub fn write_fake_file(path: &Path, fake: &str) -> Result<(), CredentialStoreErr
         parent.sync_all().map_err(|error| io_error(path, error))
     })();
     if result.is_err() {
-        let ours = fstat(&file).map_err(|error| io_error(path, error))?;
-        let current = statat(&parent, name, AtFlags::SYMLINK_NOFOLLOW)
-            .map_err(|error| io_error(path, error))?;
-        if (ours.st_dev, ours.st_ino) == (current.st_dev, current.st_ino) {
-            unlinkat(&parent, name, AtFlags::empty()).map_err(|error| io_error(path, error))?;
-            parent.sync_all().map_err(|error| io_error(path, error))?;
-        }
+        cleanup_created_file(&file, &parent, name, path)?;
     }
     result
 }
@@ -394,9 +392,7 @@ pub fn write_owner_file(
             "writer must run as the destination owner and group",
         ));
     }
-    if name.is_empty() || name.contains('/') || name == "." || name == ".." {
-        return Err(unsafe_path(&path, "file name must be one path component"));
-    }
+    validate_single_component_name(name, &path)?;
     normalized_absolute(directory)?;
     let parent = create_owner_directories(directory, uid, gid)?;
     let mut file = File::from(
@@ -422,8 +418,7 @@ pub fn write_owner_file(
         parent.sync_all().map_err(|error| io_error(&path, error))
     })();
     if let Err(error) = result {
-        let _ = unlinkat(&parent, name, AtFlags::empty());
-        let _ = parent.sync_all();
+        cleanup_created_file(&file, &parent, OsStr::new(name), &path)?;
         return Err(error);
     }
     Ok(path)
@@ -637,6 +632,36 @@ fn temporary_name() -> Result<String, CredentialStoreError> {
         text
     });
     Ok(format!("{TEMPORARY_PREFIX}{suffix}"))
+}
+
+/// Removes a newly created file only if `parent/name` still refers to the same inode.
+pub(crate) fn cleanup_created_file(
+    file: &File,
+    parent: &File,
+    name: &OsStr,
+    path: &Path,
+) -> Result<(), CredentialStoreError> {
+    let ours = fstat(file).map_err(|error| io_error(path, error))?;
+    let current = match statat(parent, name, AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(stat) => stat,
+        Err(rustix::io::Errno::NOENT) => return Ok(()),
+        Err(error) => return Err(io_error(path, error)),
+    };
+    if (ours.st_dev, ours.st_ino) == (current.st_dev, current.st_ino) {
+        match unlinkat(parent, name, AtFlags::empty()) {
+            Ok(()) => parent.sync_all().map_err(|error| io_error(path, error))?,
+            Err(rustix::io::Errno::NOENT) => {}
+            Err(error) => return Err(io_error(path, error)),
+        }
+    }
+    Ok(())
+}
+
+fn validate_single_component_name(name: &str, path: &Path) -> Result<(), CredentialStoreError> {
+    if name.is_empty() || name.contains(['/', '\0']) || name == "." || name == ".." {
+        return Err(unsafe_path(path, "file name must be one path component"));
+    }
+    Ok(())
 }
 
 fn unsafe_path(path: &Path, reason: &'static str) -> CredentialStoreError {
